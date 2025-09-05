@@ -26,6 +26,7 @@ def main():
     fixdet = FixationDetector(gaze_data=gaze_data, config=fixation_config)
     plotter = InteractivityPlotter(config=interactivity_config)
 
+    df_corr = plotter.plot_pupil_interactivity_corr_distribution(gaze_data, also_save_png=True)
     # =============================
     # Panel A: Face–Face previews
     # =============================

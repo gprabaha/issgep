@@ -97,7 +97,6 @@ class InteractivityDetector:
                     f"Call `.run()` to compute it."
                 )
         df = self.mutual_fixation_density
-        pdb.set_trace()
         if session_name:
             df = df[df['session_name'] == session_name]
         if run_number:
@@ -457,6 +456,268 @@ class InteractivityPlotter(InteractivityDetector):
                 plt.close(figB)
             else:
                 plt.show()
+
+
+    def plot_pupil_interactivity_corr_distribution(
+        self,
+        gaze_data,
+        export_dir: Optional[Path] = None,
+        also_save_png: bool = False,
+    ) -> pd.DataFrame:
+        """
+        For each (session, run): correlate m1/m2 pupil timecourses with:
+            - m1_density
+            - m2_density
+            - mutual_density
+        Assumes pupil arrays have the same length as each density for that run.
+        If there are NaNs in pupil, drop those indices from BOTH pupil and density before correlation.
+
+        Outputs:
+        - CSV of per-run correlations
+        - Illustrator-friendly PDF violin plots (and optional PNG)
+        """
+
+        # ----- Imports (local to keep method self-contained) -----
+        import numpy as np
+        import pandas as pd
+        import matplotlib.pyplot as plt
+        from itertools import combinations
+        from pathlib import Path
+        from tqdm.auto import tqdm
+        from scipy.stats import ttest_rel
+
+        # ----- Output path -----
+        try:
+            base_dir = Path(self.config.plots_dir)
+        except Exception:
+            base_dir = Path("plots")
+        out_dir = export_dir or (base_dir / "interactivity" / "pupil_corr")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # ----- Load pupil table -----
+        pupils = gaze_data.get_data("pupil")
+        if pupils is None or len(pupils) == 0:
+            raise RuntimeError("No pupil data returned by gaze_data.get_data('pupil').")
+        for col in ("session_name", "run_number", "agent", "pupil_size"):
+            if col not in pupils.columns:
+                raise ValueError(f"Pupil DataFrame missing required column: {col}")
+
+        # Expect one row per (session, run, agent); keep first occurrence
+        key_cols = ["session_name", "run_number", "agent"]
+        pupil_lookup = (
+            pupils.sort_values(key_cols)  # stable
+                .groupby(key_cols, as_index=False)
+                .agg({"pupil_size": "first"})
+        )
+
+        # Unique (session, run) pairs present in pupil data
+        run_keys = pupil_lookup[["session_name", "run_number"]].drop_duplicates()
+
+        # -------- helpers --------
+        def _corr_with_mask(pupil_arr, density_arr):
+            if pupil_arr is None or density_arr is None:
+                return np.nan
+            p = np.asarray(pupil_arr, dtype=float).ravel()
+            d = np.asarray(density_arr, dtype=float).ravel()
+            if p.size == 0 or d.size == 0 or p.size != d.size:
+                return np.nan
+            m = np.isfinite(p)
+            if m.sum() < 2:
+                return np.nan
+            pp = p[m]
+            dd = d[m]
+            if pp.size < 2 or dd.size < 2:
+                return np.nan
+            r = np.corrcoef(pp, dd)
+            return float(r[0, 1])
+
+        def _p_to_star(p):
+            if not np.isfinite(p):
+                return "n.s."
+            if p < 1e-4: return "****"
+            if p < 1e-3: return "***"
+            if p < 1e-2: return "**"
+            if p < 0.05: return "*"
+            return "n.s."
+
+        # -------- compute correlations per run --------
+        rows = []
+        for session, run in tqdm(run_keys.itertuples(index=False, name=None), desc="Correlating runs"):
+            dens = self._get_precomputed_density(session, run)
+            if not dens:
+                continue
+
+            m1_den = dens.get("m1_density", None)
+            m2_den = dens.get("m2_density", None)
+            mut_den = dens.get("mutual_density", None)
+
+            # require at least one density to exist
+            if m1_den is None and m2_den is None and mut_den is None:
+                continue
+
+            # grab pupil arrays
+            m1_row = pupil_lookup.query(
+                "session_name == @session and run_number == @run and agent == 'm1'"
+            )
+            m2_row = pupil_lookup.query(
+                "session_name == @session and run_number == @run and agent == 'm2'"
+            )
+
+            p_m1 = None if m1_row.empty else m1_row["pupil_size"].iloc[0]
+            p_m2 = None if m2_row.empty else m2_row["pupil_size"].iloc[0]
+
+            # compute all requested correlations
+            r_m1_m1 = _corr_with_mask(p_m1, m1_den)
+            r_m1_m2 = _corr_with_mask(p_m1, m2_den)
+            r_m1_mut = _corr_with_mask(p_m1, mut_den)
+
+            r_m2_m1 = _corr_with_mask(p_m2, m1_den)
+            r_m2_m2 = _corr_with_mask(p_m2, m2_den)
+            r_m2_mut = _corr_with_mask(p_m2, mut_den)
+
+            # length (choose mutual if present else m1 or m2)
+            L = None
+            for arr in (mut_den, m1_den, m2_den):
+                if arr is not None:
+                    L = len(np.asarray(arr).ravel())
+                    break
+
+            rows.append({
+                "session_name": session,
+                "run_number": run,
+                "r_m1_m1": r_m1_m1,
+                "r_m1_m2": r_m1_m2,
+                "r_m1_mutual": r_m1_mut,
+                "r_m2_m1": r_m2_m1,
+                "r_m2_m2": r_m2_m2,
+                "r_m2_mutual": r_m2_mut,
+                "L": L,
+            })
+
+        if not rows:
+            raise RuntimeError("No correlations computed. Check that density and pupil arrays exist per run.")
+
+        res_df = pd.DataFrame(rows).sort_values(["session_name", "run_number"])
+        csv_path = out_dir / "pupil_vs_density_correlations_per_run.csv"
+        res_df.to_csv(csv_path, index=False)
+
+        # ----- Plot distribution (two subplots of violins with jitter & pairwise stats) -----
+        self._set_illustrator_pdf_rc()
+
+        # data buckets
+        m1_arrays = {
+            "m1_density": res_df["r_m1_m1"].to_numpy(dtype=float),
+            "m2_density": res_df["r_m1_m2"].to_numpy(dtype=float),
+            "mutual":     res_df["r_m1_mutual"].to_numpy(dtype=float),
+        }
+        m2_arrays = {
+            "m1_density": res_df["r_m2_m1"].to_numpy(dtype=float),
+            "m2_density": res_df["r_m2_m2"].to_numpy(dtype=float),
+            "mutual":     res_df["r_m2_mutual"].to_numpy(dtype=float),
+        }
+
+        cats = ["m1_density", "m2_density", "mutual"]
+        x_pos = [1, 2, 3]
+
+        def _violin_with_points_and_quartiles(ax, arrays_dict, title):
+            data = [np.asarray(arrays_dict[c], float) for c in cats]
+
+            parts = ax.violinplot(
+                data,
+                positions=x_pos,
+                showmeans=False, showmedians=False, showextrema=False,
+                widths=0.9,
+            )
+            for pc in parts["bodies"]:
+                pc.set_alpha(0.6)
+                pc.set_edgecolor("black")
+                pc.set_linewidth(0.8)
+
+            # Quartiles & median
+            for i, arr in enumerate(data, start=1):
+                arr = arr[np.isfinite(arr)]
+                if arr.size == 0:
+                    continue
+                q1, med, q3 = np.nanpercentile(arr, [25, 50, 75])
+                ax.plot([i, i], [q1, q3], lw=3, color="black")
+                ax.scatter([i], [med], s=28, color="black", zorder=5)
+
+            # Jittered points
+            rng = np.random.default_rng(0)
+            for i, arr in enumerate(data, start=1):
+                arr = arr[np.isfinite(arr)]
+                if arr.size == 0:
+                    continue
+                x = i + rng.uniform(-0.15, 0.15, size=arr.size)
+                ax.scatter(x, arr, s=12, facecolor="white", edgecolor="black",
+                        linewidths=0.5, alpha=0.85, zorder=6)
+
+            ax.set_xticks(x_pos, cats)
+            ax.set_ylabel("Pearson r (pupil vs density)")
+            ax.set_title(title)
+            ax.axhline(0.0, ls="--", lw=1.0, color="black", alpha=0.6)
+
+        # paired stats across categories (within-run comparisons)
+        def _paired_tests(df, col_a, col_b):
+            a = df[col_a].to_numpy(dtype=float)
+            b = df[col_b].to_numpy(dtype=float)
+            m = np.isfinite(a) & np.isfinite(b)
+            if m.sum() < 2:
+                return np.nan
+            return ttest_rel(a[m], b[m], nan_policy="omit").pvalue
+
+        def _annotate_pair(ax, x1, x2, y, text, h=0.02):
+            """Draw a bracket between x1 and x2 at height y with annotation."""
+            ax.plot([x1, x1, x2, x2], [y, y+h, y+h, y], color="black", lw=1.0)
+            ax.text((x1 + x2) / 2, y + h, text, ha="center", va="bottom", fontsize=10)
+
+        # build figure
+        fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.6), sharey=True)
+
+        _violin_with_points_and_quartiles(axes[0], m1_arrays, "M1 pupil vs densities")
+        _violin_with_points_and_quartiles(axes[1], m2_arrays, "M2 pupil vs densities")
+
+        # Pairwise (within-run) comparisons for M1
+        pairs = [(0,1), (0,2), (1,2)]  # (m1 vs m2), (m1 vs mutual), (m2 vs mutual)
+        # choose y-levels a bit above current ymax
+        y_top = max(
+            np.nanmax(list(m1_arrays.values()) + list(m2_arrays.values())),
+            0.0
+        )
+        # fallback if all nans
+        if not np.isfinite(y_top):
+            y_top = 0.0
+        step = 0.08 if np.isfinite(y_top) else 0.08
+        start = y_top + 0.05
+
+        # M1 stats
+        p_m1_01 = _paired_tests(res_df, "r_m1_m1", "r_m1_m2")
+        p_m1_02 = _paired_tests(res_df, "r_m1_m1", "r_m1_mutual")
+        p_m1_12 = _paired_tests(res_df, "r_m1_m2", "r_m1_mutual")
+        for k, (i, j) in enumerate(pairs):
+            p = [p_m1_01, p_m1_02, p_m1_12][k]
+            _annotate_pair(axes[0], x_pos[i], x_pos[j], start + k*step, _p_to_star(p))
+
+        # M2 stats
+        p_m2_01 = _paired_tests(res_df, "r_m2_m1", "r_m2_m2")
+        p_m2_02 = _paired_tests(res_df, "r_m2_m1", "r_m2_mutual")
+        p_m2_12 = _paired_tests(res_df, "r_m2_m2", "r_m2_mutual")
+        for k, (i, j) in enumerate(pairs):
+            p = [p_m2_01, p_m2_02, p_m2_12][k]
+            _annotate_pair(axes[1], x_pos[i], x_pos[j], start + k*step, _p_to_star(p))
+
+        fig.tight_layout()
+
+        # Save
+        pdf_path = out_dir / "pupil_vs_density_corr_violins.pdf"
+        fig.savefig(pdf_path, bbox_inches="tight")
+        if also_save_png:
+            fig.savefig(out_dir / "pupil_vs_density_corr_violins.png", dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        return res_df
+
+
 
     # ======== Core per-run plot (uses precomp for face–face) ========
 
