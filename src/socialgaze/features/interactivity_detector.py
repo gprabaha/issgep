@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 import logging
 from typing import Optional
+from typing import List, Tuple
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
 from joblib import Parallel, delayed
 from scipy.ndimage import gaussian_filter1d
+from multiprocessing import Pool
 
 from socialgaze.utils.saving_utils import save_df_to_pkl
 from socialgaze.utils.loading_utils import load_df_from_pkl
@@ -132,37 +134,122 @@ class InteractivityDetector:
         return self.mutual_fixation_density
 
 
-    def compute_interactivity_periods(self, overwrite: bool = False) -> None:
+    def compute_interactivity_states(self, overwrite: bool = False, debug: bool = False) -> pd.DataFrame:
         """
-        Computes or loads periods of interactivity (start/stop indices) for each session and run,
-        using thresholded mutual fixation density. Stores the result in self.interactivity_df.
-        Args:
-            overwrite (bool): If True, recompute and overwrite existing file. Otherwise, try to load.
-        """
-        output_path = self.config.interactivity_df_path
+        Segment mutual fixation density into interactivity states per (session, run).
 
-        if not overwrite and os.path.exists(output_path):
-            logger.info(f"Interactivity periods already exist. Loading from: {output_path}")
-            self.interactivity_periods = load_df_from_pkl(output_path)
-            return
-        if self.mutual_fixation_density is None:
+        Routing:
+          - If config.num_interactivity_states == 2:
+              Use legacy thresholding: state=1 if density > 0.63 * mean(density), else 0.
+          - Else (>=3):
+              Use numerical labeling (GMM on log1p density with quantile fallback),
+              ordering states by increasing mean density. GMM is fit on a downsampled
+              subset for speed, then labels are predicted for all samples.
+
+        Parallelization:
+          - If debug=True => force serial for easier tracing.
+          - Else, parallelize across (session, run) groups using multiprocessing.
+          - Shows a tqdm progress bar in both modes.
+
+        Saves to config.interactivity_df_path (if provided).
+        Also sets self.interactivity_states_df (and self.interactivity_periods for backward compat).
+
+        Args:
+            overwrite: If False and a saved dataframe exists, loads it.
+            debug: If True, run serially with more deterministic behavior.
+
+        Returns:
+            pd.DataFrame with columns ['session_name', 'run_number', 'state', 'start', 'stop'].
+        """
+
+        output_path = getattr(self.config, "interactivity_df_path", None)
+
+        if not overwrite and output_path and os.path.exists(output_path):
+            logger.info(f"Interactivity states already exist. Loading from: {output_path}")
+            df = load_df_from_pkl(output_path)
+            self.interactivity_states_df = df
+            self.interactivity_periods = df  # backward compatibility
+            return df
+
+        # Ensure mutual fixation density table is available
+        if getattr(self, "mutual_fixation_density", None) is None:
             logger.info("No mutual fixation density in memory, attempting to load.")
             self.mutual_fixation_density = self.load_fix_densities()
-        results = []
-        for (session, run), group in self.mutual_fixation_density.groupby(["session_name", "run_number"]):
-            mutual = np.array(group["mutual_density"].values[0])
-            threshold = self.config.interactivity_threshold * np.mean(mutual)
-            is_interactive = mutual > threshold
-            periods = _get_interactive_periods(is_interactive)
-            for start, stop in periods:
-                results.append({
-                    "session_name": session,
-                    "run_number": run,
-                    "start": start,
-                    "stop": stop
-                })
-        self.interactivity_periods = pd.DataFrame(results)
-        return self.interactivity_periods 
+
+        # Configuration
+        k = int(getattr(self.config, "num_interactivity_states", 2))
+        if k < 2:
+            logger.warning("num_interactivity_states < 2; forcing K=2.")
+            k = 2
+
+        min_len = int(getattr(self.config, "min_state_run_length", 0))  # samples; 0 disables merging
+        use_parallel_flag = getattr(self.config, "use_parallel", True)
+        use_parallel = (not debug) and use_parallel_flag
+
+        # Limit GMM fitting sample size for speed (predict on full series afterward)
+        gmm_fit_max_samples = int(getattr(self.config, "gmm_fit_max_samples", 50_000))
+
+        # Build work list
+        groups = []
+        for (session, run), group in self.mutual_fixation_density.groupby(["session_name", "run_number"], sort=False):
+            try:
+                mutual = np.asarray(group["mutual_density"].values[0], dtype=float)
+            except Exception as e:
+                logger.warning(f"Missing/invalid mutual_density for ({session}, {run}): {e}")
+                continue
+            if mutual.size == 0 or not np.isfinite(mutual).any():
+                logger.warning(f"Empty/invalid mutual for ({session}, {run}); skipping.")
+                continue
+            groups.append((str(session), int(run), mutual))
+
+        if not groups:
+            logger.warning("No valid (session, run) groups found for interactivity state computation.")
+            empty = pd.DataFrame(columns=["session_name", "run_number", "state", "start", "stop"])
+            self.interactivity_states_df = empty
+            self.interactivity_periods = empty
+            return empty
+
+        # Prepare arguments per group
+        task_args = [
+            (session, run, mutual, k, min_len, gmm_fit_max_samples)
+            for (session, run, mutual) in groups
+        ]
+
+        results_rows = []
+
+        if use_parallel:
+            # Determine number of workers
+            try:
+                num_workers = int(getattr(self, "params", {}).get("num_cpus", 0)) or int(getattr(self.config, "num_cpus", 0))
+            except Exception:
+                num_workers = 0
+            if num_workers <= 0:
+                import os as _os
+                num_workers = max(1, (_os.cpu_count() or 2) - 1)
+
+            with Pool(processes=num_workers) as pool:
+                for rows in tqdm(pool.imap_unordered(_process_one_run_interactivity_state, task_args),
+                                 total=len(task_args), desc="Interactivity states"):
+                    if rows:
+                        results_rows.extend(rows)
+        else:
+            for args in tqdm(task_args, total=len(task_args), desc="Interactivity states (serial)"):
+                rows = _process_one_run_interactivity_state(args)
+                if rows:
+                    results_rows.extend(rows)
+
+        df = pd.DataFrame(results_rows, columns=["session_name", "run_number", "state", "start", "stop"])
+        if not df.empty:
+            df = df.sort_values(["session_name", "run_number", "state", "start"]).reset_index(drop=True)
+
+        self.interactivity_states_df = df
+        self.interactivity_periods = df  # backward compatibility for downstream code
+
+        if output_path:
+            save_df_to_pkl(df, output_path)
+            logger.info(f"Saved interactivity states to: {output_path}")
+
+        return df
 
 
     def save_interactivity_periods(self, path: str = None):
@@ -180,6 +267,7 @@ class InteractivityDetector:
         self.interactivity_periods = load_df_from_pkl(path)
         logger.info("Loaded interactivity dataframe from %s", path)
         return self.interactivity_periods
+
 
     def get_interactivity_periods(self, session_name: str = None, run_number: str = None) -> pd.DataFrame:
         """
@@ -297,22 +385,222 @@ def normalize_density(arr):
     return (arr - np.min(arr)) / (np.max(arr) - np.min(arr) + 1e-8)
 
 
-def _get_interactive_periods(binary_vector):
+# ========== Module-level helpers (keep outside the class for pickling) ==========
+def _process_one_run_interactivity_state(args: Tuple[str, int, np.ndarray, int, int, int]) -> List[dict]:
     """
-    Returns a list of (start, stop) indices where stop is inclusive.
-    Safe for use with: v[start:stop+1]
+    Worker that computes state segments for one (session, run).
+    Args:
+        args: (session, run, mutual, k, min_len, gmm_fit_max_samples)
+    Returns:
+        List[dict] rows with keys: session_name, run_number, state, start, stop
     """
-    vec = np.asarray(binary_vector, dtype=int)
+    session, run, mutual, k, min_len, gmm_fit_max_samples = args
+    mutual = np.asarray(mutual, dtype=float)
+    mutual = np.where(np.isfinite(mutual), mutual, 0.0)
+    mutual = np.clip(mutual, 0.0, None)
+
+    # Label per sample
+    if k == 2:
+        labels = _label_by_threshold_2state(mutual)
+    else:
+        labels, _ = _label_density_into_k_states_fast(mutual, k=k, fit_max=gmm_fit_max_samples)
+
+    # Merge short runs if requested
+    if min_len > 1:
+        labels = _merge_short_state_runs(labels, min_len=min_len)
+
+    # Emit contiguous periods per state
+    out = []
+    for s in range(k):
+        for start, stop in _get_periods_for_state(labels, state=s):
+            out.append({
+                "session_name": session,
+                "run_number": int(run),
+                "state": int(s),
+                "start": int(start),
+                "stop": int(stop),
+            })
+    return out
+
+
+def _label_by_threshold_2state(mutual: np.ndarray) -> np.ndarray:
+    """Legacy 2-state thresholding: 1 if x > 0.63 * mean(x), else 0."""
+    x = np.asarray(mutual, dtype=float)
+    thr = 0.63 * float(np.nanmean(x)) if x.size else 0.0
+    return (x > thr).astype(int)
+
+
+def _label_density_into_k_states_fast(mutual: np.ndarray, k: int, fit_max: int = 50_000) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Numerical segmentation for k>=3 via GMM on log1p(mutual) with downsampled fitting,
+    predicting labels for all samples. Quantile fallback if GMM fails/unsuitable.
+
+    Returns:
+        labels: (N,) int in [0..k-1], ordered low->high density
+        state_means: (k,) float, mean density per state (original scale)
+    """
+    from sklearn.mixture import GaussianMixture
+
+    x = np.asarray(mutual, dtype=float)
+    x = np.where(np.isfinite(x), x, 0.0)
+    x = np.clip(x, 0.0, None)
+
+    labels = None
+    state_means = None
+
+    try:
+        z = np.log1p(x)
+        N = z.size
+
+        # Downsample for fitting if needed (preserve extremes with simple stratification)
+        if N > fit_max:
+            # Stratify by quantile bins to retain tail structure
+            q_bins = 64 if fit_max >= 64000 else 32
+            edges = np.quantile(z, np.linspace(0, 1, q_bins + 1))
+            edges = _make_strictly_increasing(edges)
+            bin_ids = np.clip(np.digitize(z, edges[1:-1], right=True), 0, q_bins - 1)
+
+            # Target samples per bin (proportional allocation)
+            rng = np.random.default_rng(0)
+            sample_idx = []
+            for b in range(q_bins):
+                idx_b = np.nonzero(bin_ids == b)[0]
+                if idx_b.size == 0:
+                    continue
+                # proportional allocation
+                n_b = max(1, int(round(fit_max * (idx_b.size / N))))
+                n_b = min(n_b, idx_b.size)
+                sample_idx.append(rng.choice(idx_b, size=n_b, replace=False))
+            sample_idx = np.concatenate(sample_idx) if sample_idx else rng.choice(N, size=min(fit_max, N), replace=False)
+            z_fit = z[sample_idx].reshape(-1, 1)
+        else:
+            z_fit = z.reshape(-1, 1)
+
+        # Guardrails
+        if np.unique(z_fit).size < k or x.size < (3 * k):
+            raise RuntimeError("Insufficient variation for stable GMM; using quantiles.")
+
+        gmm = GaussianMixture(
+            n_components=k,
+            covariance_type="full",
+            reg_covar=1e-6,
+            max_iter=200,
+            random_state=0,
+        )
+        gmm.fit(z_fit)
+
+        # Predict for all samples
+        z_all = z.reshape(-1, 1)
+        raw_lbl = gmm.predict(z_all)  # 0..k-1
+
+        # Order components by mean in log-space (equivalently by mean density)
+        comp_order = np.argsort(gmm.means_.ravel())  # low->high
+        remap = np.empty_like(comp_order)
+        remap[comp_order] = np.arange(k)
+        labels = remap[raw_lbl]
+
+        # Means on original scale (optional, may help QA)
+        state_means = np.zeros(k, dtype=float)
+        for s in range(k):
+            xs = x[labels == s]
+            state_means[s] = float(np.nanmean(xs)) if xs.size else 0.0
+
+    except Exception:
+        # Quantile fallback (equal-mass bins), ensure strictly increasing edges
+        q = np.linspace(0, 1, k + 1)
+        edges = np.quantile(x, q)
+        edges = _make_strictly_increasing(edges)
+        labels = np.clip(np.digitize(x, edges[1:-1], right=True), 0, k - 1)
+        state_means = np.array([x[labels == s].mean() if np.any(labels == s) else 0.0 for s in range(k)], dtype=float)
+
+    return labels.astype(int), state_means
+
+
+def _make_strictly_increasing(edges: np.ndarray, eps: float = 1e-9) -> np.ndarray:
+    """Ensure quantile edges are strictly increasing to satisfy digitize semantics."""
+    out = edges.astype(float).copy()
+    for i in range(1, out.size):
+        if out[i] <= out[i - 1]:
+            out[i] = out[i - 1] + eps
+    return out
+
+
+def _merge_short_state_runs(labels: np.ndarray, min_len: int) -> np.ndarray:
+    """
+    Merge contiguous runs shorter than `min_len` samples into a neighbor state to reduce flicker.
+    """
+    lab = labels.astype(int).copy()
+    starts, stops = _get_change_points(lab)
+    i = 0
+    while i < len(starts):
+        s, e = starts[i], stops[i]
+        if (e - s + 1) < min_len:
+            left_state = lab[s - 1] if s > 0 else None
+            right_state = lab[e + 1] if e + 1 < lab.size else None
+
+            if left_state is None and right_state is None:
+                i += 1
+            elif left_state is None:
+                lab[s:e + 1] = right_state
+            elif right_state is None:
+                lab[s:e + 1] = left_state
+            else:
+                # Prefer merging into the longer neighbor run
+                left_len = (s - 1) - _prev_run_start(lab, s - 1) + 1 if s > 0 else 0
+                right_len = _next_run_end(lab, e + 1) - (e + 1) + 1 if (e + 1) < lab.size else 0
+                target = left_state if left_len >= right_len else right_state
+                lab[s:e + 1] = target
+
+            # Recompute segments after merge
+            starts, stops = _get_change_points(lab)
+            i = max(0, i - 1)
+            continue
+        i += 1
+    return lab
+
+
+def _prev_run_start(v: np.ndarray, idx: int) -> int:
+    """Start index of the contiguous run containing v[idx], scanning left."""
+    val = v[idx]
+    i = idx
+    while i > 0 and v[i - 1] == val:
+        i -= 1
+    return i
+
+
+def _next_run_end(v: np.ndarray, idx: int) -> int:
+    """End index of the contiguous run containing v[idx], scanning right."""
+    val = v[idx]
+    i = idx
+    n = v.size
+    while i + 1 < n and v[i + 1] == val:
+        i += 1
+    return i
+
+
+def _get_change_points(labels: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return start/stop (inclusive) of contiguous label runs."""
+    v = labels.astype(int)
+    if v.size == 0:
+        return np.array([], dtype=int), np.array([], dtype=int)
+    pad = np.pad(v, (1, 1), constant_values=v[0])
+    boundaries = np.nonzero(np.diff(pad) != 0)[0]
+    starts = np.r_[0, boundaries]
+    stops = np.r_[boundaries - 1, v.size - 1]
+    return starts, stops
+
+
+def _get_periods_for_state(labels: np.ndarray, state: int) -> List[Tuple[int, int]]:
+    """Return (start, stop) segments (inclusive) where labels == state."""
+    vec = (labels == state).astype(int)
     if np.all(vec == 0):
         return []
-
     padded = np.pad(vec, (1, 1), constant_values=0)
     change_indices = np.flatnonzero(np.diff(padded))
-
     starts = change_indices[::2]
-    stops = change_indices[1::2] - 1  # make 'stop' inclusive
-
+    stops = change_indices[1::2] - 1
     return list(zip(starts, stops))
+
 
 
 
@@ -1050,6 +1338,7 @@ class InteractivityPlotter(InteractivityDetector):
             return []
         return [(int(s), int(e)) for s, e in zip(df["start"].to_numpy(), df["stop"].to_numpy())]
     
+
 
 # --- Helper: plot long polylines as smaller subpaths (Illustrator-safe) ---
 def _plot_chunked_line(

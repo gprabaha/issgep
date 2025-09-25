@@ -10,6 +10,7 @@ periods based on a density threshold, and saves both outputs.
 """
 
 import logging
+import pdb
 from socialgaze.config.interactivity_config import InteractivityConfig
 from socialgaze.features.interactivity_detector import InteractivityDetector
 
@@ -48,14 +49,14 @@ def main():
     # Compute and save interactivity periods
     logger.info("Extracting interactivity periods...")
     overwrite = True
-    detector.compute_interactivity_periods(overwrite)
-    detector.save_interactivity_periods()
+    detector.compute_interactivity_states(overwrite)
     logger.info("Interactivity periods computed and saved.")
 
     # Preview interactivity periods
     print("\n=== Head of Interactivity Period DataFrame ===")
     print(detector.get_interactivity_periods().head())
 
+    pdb.set_trace()
 
 if __name__ == "__main__":
     main()
