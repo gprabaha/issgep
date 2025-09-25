@@ -1,6 +1,8 @@
 import logging
 from pathlib import Path
 
+import pdb
+
 from socialgaze.config.base_config import BaseConfig
 from socialgaze.config.fixation_config import FixationConfig
 from socialgaze.config.interactivity_config import InteractivityConfig
@@ -27,6 +29,7 @@ def main():
     plotter = InteractivityPlotter(config=interactivity_config)
 
     df_corr = plotter.plot_pupil_interactivity_corr_distribution(gaze_data, also_save_png=True)
+    
     # =============================
     # Panel A: Face–Face previews
     # =============================
