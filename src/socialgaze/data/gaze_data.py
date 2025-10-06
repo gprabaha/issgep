@@ -153,7 +153,6 @@ class GazeData:
 
 
     # Load and save generated dataframes
-    
     def load_dataframes(self, data_types: Optional[List[str]] = None):
         """
         Loads previously saved DataFrames from .pkl files into self.

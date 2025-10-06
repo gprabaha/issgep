@@ -1,5 +1,7 @@
 # src/socialgaze/features/psth_extractor.py
 
+import pdb
+
 import os
 import logging
 from typing import Optional, Iterable
@@ -15,7 +17,6 @@ from scipy.stats import ttest_ind
 from matplotlib import rc_context
 from matplotlib.patches import Rectangle
 from matplotlib.colors import TwoSlopeNorm
-
 
 
 from socialgaze.utils.saving_utils import save_df_to_pkl
@@ -42,9 +43,8 @@ class PSTHExtractor:
     # ----------------------------
     # == Public compute methods ==
     # ----------------------------
-
     def compute_psth_per_trial(self):
-        """Always compute and save PSTH per trial"""
+        """Always compute and save PSTH per trial (state-aware)."""
         logger.info("Computing PSTH per trial...")
 
         if self.gaze_data.neural_timeline is None:
@@ -52,11 +52,13 @@ class PSTHExtractor:
         if self.fixation_detector.fixations is None:
             self.fixation_detector.load_dataframes("fixations")
         if self.interactivity_detector.interactivity_periods is None:
-            self.interactivity_detector.load_interactivity_periods()
+            self.interactivity_detector.load_interactivity_states()
         if self.spike_data.spike_df is None:
             self.spike_data.load_dataframes()
 
-        interactivity_df = self.interactivity_detector.get_interactivity_periods()
+        interactivity_df = self.interactivity_detector.get_interactivity_states()
+        num_states = int(getattr(self.interactivity_detector.config, "num_interactivity_states", 2))
+
         session_groups = self.fixation_detector.fixations.groupby("session_name")
 
         tasks = [
@@ -66,7 +68,8 @@ class PSTHExtractor:
                 self.spike_data.spike_df.query("session_name == @session_name"),
                 interactivity_df,
                 self.gaze_data,
-                self.config
+                self.config,
+                num_states,  # NEW
             )
             for session_name, session_fix_df in session_groups
         ]
@@ -375,7 +378,8 @@ def _process_session_for_psth(
     spike_data_df,
     interactivity_df,
     gaze_data,
-    config
+    config,
+    num_states: int,  # NEW
 ):
     all_psth_rows = []
     m1_fix_df = session_fix_df[session_fix_df["agent"] == "m1"]
@@ -385,7 +389,7 @@ def _process_session_for_psth(
         unit_meta = {
             "region": unit_row.get("region"),
             "unit_uuid": unit_row.get("unit_uuid"),
-            "channel": unit_row.get("channel")
+            "channel": unit_row.get("channel"),
         }
 
         for run_number, run_fix_df in m1_fix_df.groupby("run_number"):
@@ -397,26 +401,46 @@ def _process_session_for_psth(
                 logger.warning(f"No neural timeline for session={session_name}, run={run_number}")
                 continue
 
-            inter_windows = list(zip(
-                *interactivity_df.query(
-                    "session_name == @session_name and run_number == @run_number"
-                )[["start", "stop"]].values.T
-            )) if not interactivity_df.empty else []
-
+            # ---- BUILD STATE LABELS PER INDEX (length = len(neural_times)) ----
+            run_number = int(run_number)
+            run_inter = interactivity_df.query(
+                "session_name == @session_name and run_number == @run_number"
+            )
+            int_state_labels = np.full(len(neural_times), -1, dtype=int)  # -1 = unknown/no state
+            if not run_inter.empty:
+                for _, r in run_inter.iterrows():
+                    s = int(r["state"])
+                    st = int(r["start"])
+                    en = int(r["stop"])
+                    # clamp to valid range:
+                    st = max(st, 0)
+                    en = min(en, len(int_state_labels))
+                    if en > st:
+                        int_state_labels[st:en+1] = s
+            
             psth_rows = _compute_psth_for_fixations_in_a_run(
                 run_fix_df,
                 neural_times,
                 spike_times,
-                inter_windows,
+                int_state_labels,       # CHANGED: pass label vector
                 unit_meta,
-                config
+                config,
+                num_states,   # NEW
             )
             all_psth_rows.extend(psth_rows)
 
     return all_psth_rows
 
 
-def _compute_psth_for_fixations_in_a_run(fix_df, neural_times, spike_times, interactive_periods, unit_metadata, config):
+def _compute_psth_for_fixations_in_a_run(
+    fix_df,
+    neural_times,
+    spike_times,
+    interactivity_state_labels: np.ndarray,  # CHANGED
+    unit_metadata,
+    config,
+    num_states: int,                   # NEW
+):
     bin_size = config.psth_bin_size
     start_offset, end_offset = config.psth_window
     num_bins = int((end_offset - start_offset) / bin_size)
@@ -429,10 +453,11 @@ def _compute_psth_for_fixations_in_a_run(fix_df, neural_times, spike_times, inte
         "start_offset": start_offset,
         "end_offset": end_offset,
         "num_bins": num_bins,
-        "interactive_periods": interactive_periods,
+        "interactivity_state_labels": interactivity_state_labels,  # CHANGED
         "unit_metadata": unit_metadata,
         "do_smoothing": getattr(config, "do_smoothing", False),
         "smoothing_sigma_bins": getattr(config, "smoothing_bin_sigma", 1.0),
+        "num_states": num_states,  # NEW
     }
 
     return [
@@ -451,10 +476,11 @@ def _process_fixation_row_for_psth(
     start_offset,
     end_offset,
     num_bins,
-    interactive_periods,
+    interactivity_state_labels: np.ndarray,  # CHANGED
     unit_metadata,
     do_smoothing,
     smoothing_sigma_bins,
+    num_states: int,  # NEW
 ):
     idx_start = int(row["start"])
     idx_stop = int(row["stop"])
@@ -470,7 +496,13 @@ def _process_fixation_row_for_psth(
     if do_smoothing:
         firing_rate = gaussian_filter1d(firing_rate, sigma=smoothing_sigma_bins)
 
-    is_interactive = any(start <= idx_start < stop for start, stop in interactive_periods)
+    # ---- NEW: look up the state id at the fixation start index ----
+    state_id = int(interactivity_state_labels[idx_start]) if 0 <= idx_start < len(interactivity_state_labels) else -1
+    
+    # Back-compat flag (useful if you still plot old 2-state summaries):
+    is_interactive = None
+    if num_states == 2 and state_id in (0, 1):
+        is_interactive = "interactive" if state_id == 1 else "non-interactive"
 
     return {
         "session_name": row["session_name"],
@@ -479,11 +511,11 @@ def _process_fixation_row_for_psth(
         "fixation_start_idx": idx_start,
         "fixation_stop_idx": idx_stop,
         "category": row.get("category"),
-        "is_interactive": "interactive" if is_interactive else "non-interactive",
+        "interactivity_state": state_id,  # 0,1,2,... or -1 if unknown
+        "is_interactive": is_interactive, # None when k>=3
         "firing_rate": firing_rate.tolist(),
-        **unit_metadata
+        **unit_metadata,
     }
-
 
 
 

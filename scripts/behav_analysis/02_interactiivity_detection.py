@@ -47,14 +47,14 @@ def main():
     # print(detector.get_density().head())
 
     # Compute and save interactivity periods
-    logger.info("Extracting interactivity periods...")
-    overwrite = True
-    detector.compute_interactivity_states(overwrite)
-    logger.info("Interactivity periods computed and saved.")
+    # logger.info("Extracting interactivity periods...")
+    # overwrite = True
+    # detector.compute_interactivity_states(overwrite)
+    # logger.info("Interactivity periods computed and saved.")
 
     # Preview interactivity periods
     print("\n=== Head of Interactivity Period DataFrame ===")
-    print(detector.get_interactivity_periods().head())
+    print(detector.get_interactivity_states().head())
 
     pdb.set_trace()
 

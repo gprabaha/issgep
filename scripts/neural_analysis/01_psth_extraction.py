@@ -60,6 +60,8 @@ def main():
         interactivity_detector=interactivity_detector,
     )
 
+    logger.info("Starting per-fixation PSTH extraction...")
+    extractor.compute_psth_per_trial()
     psth_per_trial = extractor.fetch_psth("trial_wise")
     pdb.set_trace()
 

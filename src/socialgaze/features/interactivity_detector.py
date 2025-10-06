@@ -252,16 +252,7 @@ class InteractivityDetector:
         return df
 
 
-    def save_interactivity_periods(self, path: str = None):
-        """Saves the interactivity_df to disk as a pickle file."""
-        if self.interactivity_periods is None:
-            raise ValueError("No interactivity data to save.")
-        path = path or self.config.interactivity_df_path
-        save_df_to_pkl(self.interactivity_periods, path)
-        logger.info("Saved interactivity dataframe to %s", path)
-
-
-    def load_interactivity_periods(self, path: str = None) -> pd.DataFrame:
+    def load_interactivity_states(self, path: str = None) -> pd.DataFrame:
         """Loads the interactivity_df from disk."""
         path = path or self.config.interactivity_df_path
         self.interactivity_periods = load_df_from_pkl(path)
@@ -269,14 +260,14 @@ class InteractivityDetector:
         return self.interactivity_periods
 
 
-    def get_interactivity_periods(self, session_name: str = None, run_number: str = None) -> pd.DataFrame:
+    def get_interactivity_states(self, session_name: str = None, run_number: str = None) -> pd.DataFrame:
         """
         Returns the interactivity periods, optionally filtered by session and run.
         Loads from disk if not already in memory.
         """
         if self.interactivity_periods is None:
             logger.info("Interactivity dataframe not in memory. Loading from disk.")
-            self.load_interactivity_periods()
+            self.load_interactivity_states()
         df = self.interactivity_periods
         if session_name:
             df = df[df["session_name"] == session_name]
@@ -385,7 +376,8 @@ def normalize_density(arr):
     return (arr - np.min(arr)) / (np.max(arr) - np.min(arr) + 1e-8)
 
 
-# ========== Module-level helpers (keep outside the class for pickling) ==========
+
+
 def _process_one_run_interactivity_state(args: Tuple[str, int, np.ndarray, int, int, int]) -> List[dict]:
     """
     Worker that computes state segments for one (session, run).
@@ -451,30 +443,7 @@ def _label_density_into_k_states_fast(mutual: np.ndarray, k: int, fit_max: int =
     try:
         z = np.log1p(x)
         N = z.size
-
-        # Downsample for fitting if needed (preserve extremes with simple stratification)
-        if N > fit_max:
-            # Stratify by quantile bins to retain tail structure
-            q_bins = 64 if fit_max >= 64000 else 32
-            edges = np.quantile(z, np.linspace(0, 1, q_bins + 1))
-            edges = _make_strictly_increasing(edges)
-            bin_ids = np.clip(np.digitize(z, edges[1:-1], right=True), 0, q_bins - 1)
-
-            # Target samples per bin (proportional allocation)
-            rng = np.random.default_rng(0)
-            sample_idx = []
-            for b in range(q_bins):
-                idx_b = np.nonzero(bin_ids == b)[0]
-                if idx_b.size == 0:
-                    continue
-                # proportional allocation
-                n_b = max(1, int(round(fit_max * (idx_b.size / N))))
-                n_b = min(n_b, idx_b.size)
-                sample_idx.append(rng.choice(idx_b, size=n_b, replace=False))
-            sample_idx = np.concatenate(sample_idx) if sample_idx else rng.choice(N, size=min(fit_max, N), replace=False)
-            z_fit = z[sample_idx].reshape(-1, 1)
-        else:
-            z_fit = z.reshape(-1, 1)
+        z_fit = z.reshape(-1, 1)
 
         # Guardrails
         if np.unique(z_fit).size < k or x.size < (3 * k):
@@ -490,7 +459,7 @@ def _label_density_into_k_states_fast(mutual: np.ndarray, k: int, fit_max: int =
         gmm.fit(z_fit)
 
         # Predict for all samples
-        z_all = z.reshape(-1, 1)
+        z_all = z_fit
         raw_lbl = gmm.predict(z_all)  # 0..k-1
 
         # Order components by mean in log-space (equivalently by mean density)
