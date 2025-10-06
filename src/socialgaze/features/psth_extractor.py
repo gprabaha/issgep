@@ -92,30 +92,28 @@ class PSTHExtractor:
 
 
     def compute_avg_face_obj(self):
-        """Always compute and save avg_face_obj"""
+        """Compute and save average PSTH collapsed across states: face vs object."""
         if self.psth_per_trial is None:
             logger.info("PSTH per trial not found in memory — fetching it first...")
             self.fetch_psth("trial_wise")
 
-        logger.info("Computing average PSTH: face vs object...")
+        logger.info("Computing average PSTH: face vs object (state-independent)...")
+
+        df = self.psth_per_trial
+        df = df[df["category"].isin(["face", "object"])].copy()
 
         rows = []
-        grouped = self.psth_per_trial.groupby(["unit_uuid", "category"])
-        for (unit_uuid, category), group in grouped:
-            if category not in ["face", "object"]:
-                continue
+        for (unit_uuid, category), group in df.groupby(["unit_uuid", "category"], sort=False):
             psth_array = np.stack(group["firing_rate"].apply(np.array))
             mean_psth = psth_array.mean(axis=0)
-            row = group.iloc[0].to_dict()
+            row0 = group.iloc[0]
             rows.append({
                 "unit_uuid": unit_uuid,
-                "category": category,
+                "category": category,                 # "face" or "object"
+                "interactivity_state": "all",         # explicit tag for clarity
                 "avg_firing_rate": mean_psth.tolist(),
-                "region": row.get("region"),
-                "channel": row.get("channel"),
-                "session_name": row.get("session_name"),
-                "run_number": row.get("run_number"),
-                "agent": row.get("agent"),
+                "region": row0.get("region"),
+                "channel": row0.get("channel"),
             })
 
         self.avg_face_obj = pd.DataFrame(rows)
@@ -123,41 +121,70 @@ class PSTHExtractor:
         logger.info(f"Saved avg_face_obj to {self.config.avg_face_obj_path}")
 
 
-    def compute_avg_int_non_int_face(self):
-        """Always compute and save avg_int_non_int_face with category = face_interactive / face_non_interactive"""
+    def compute_avg_psth_by_state_and_category(self):
+        """
+        Compute and save average PSTH per (unit_uuid, category, interactivity_state),
+        where category ∈ {"face","object"} and interactivity_state ∈ {0..k-1,"all"}.
+        - Rows with unknown state (-1) are excluded from per-state means.
+        - Adds 'all' rows that collapse over states (state-independent).
+        """
         if self.psth_per_trial is None:
             logger.info("PSTH per trial not found in memory — fetching it first...")
             self.fetch_psth("trial_wise")
 
-        logger.info("Computing average PSTH: face_interactive vs face_non_interactive...")
+        logger.info("Computing average PSTH by state and category (face/object)...")
 
-        df = self.psth_per_trial.copy()
-        df = df[df["category"] == "face"]
+        df = self.psth_per_trial
+        df = df[df["category"].isin(["face", "object"])].copy()
 
-        df["adjusted_category"] = df["is_interactive"].map(
-            lambda val: "face_interactive" if val == "interactive" else "face_non_interactive"
-        )
+        if "interactivity_state" not in df.columns:
+            raise RuntimeError("psth_per_trial is missing 'interactivity_state'. "
+                            "Make sure PSTH extraction was run with state-aware labels.")
 
         rows = []
-        grouped = df.groupby(["unit_uuid", "adjusted_category"])
-        for (unit_uuid, adjusted_category), group in grouped:
+
+        # ---- Per-state means (exclude unknown state -1) ----
+        by_state = df[df["interactivity_state"].astype(int) >= 0]
+        for (unit_uuid, category, state_id), group in by_state.groupby(
+            ["unit_uuid", "category", "interactivity_state"], sort=False
+        ):
             psth_array = np.stack(group["firing_rate"].apply(np.array))
             mean_psth = psth_array.mean(axis=0)
-            row = group.iloc[0].to_dict()
+            row0 = group.iloc[0]
             rows.append({
                 "unit_uuid": unit_uuid,
-                "category": adjusted_category,
+                "category": category,                      # "face" or "object"
+                "interactivity_state": int(state_id),      # 0..k-1
                 "avg_firing_rate": mean_psth.tolist(),
-                "region": row.get("region"),
-                "channel": row.get("channel"),
-                "session_name": row.get("session_name"),
-                "run_number": row.get("run_number"),
-                "agent": row.get("agent"),
+                "region": row0.get("region"),
+                "channel": row0.get("channel"),
             })
 
-        self.avg_int_non_int_face = pd.DataFrame(rows)
-        save_df_to_pkl(self.avg_int_non_int_face, self.config.avg_int_non_int_face_path)
-        logger.info(f"Saved avg_int_non_int_face to {self.config.avg_int_non_int_face_path}")
+        # ---- State-independent ("all") means ----
+        for (unit_uuid, category), group in df.groupby(["unit_uuid", "category"], sort=False):
+            psth_array = np.stack(group["firing_rate"].apply(np.array))
+            mean_psth = psth_array.mean(axis=0)
+            row0 = group.iloc[0]
+            rows.append({
+                "unit_uuid": unit_uuid,
+                "category": category,
+                "interactivity_state": "all",              # collapsed across states
+                "avg_firing_rate": mean_psth.tolist(),
+                "region": row0.get("region"),
+                "channel": row0.get("channel"),
+            })
+
+        out = pd.DataFrame(rows)
+
+        # save
+        out_path = getattr(self.config, "avg_psth_by_int_state_and_category_path", Path("data/processed_data/avg_psth_by_int_state_and_category_path.pkl"))
+
+        save_df_to_pkl(out, out_path)
+        self.avg_by_state_and_category = out
+        logger.info(f"Saved avg_by_state_and_category to {out_path}")
+
+        return out
+
 
 
     # ------------------------

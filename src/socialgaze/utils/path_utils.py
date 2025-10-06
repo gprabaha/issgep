@@ -583,6 +583,9 @@ class PSTHPaths:
 
     def get_avg_int_non_int_face_path(self) -> Path:
         return self.get_psth_output_dir() / "avg_int_non_int_face.pkl"
+    
+    def get_avg_psth_by_int_state_and_category_path(self) -> Path:
+        return self.get_psth_output_dir() / "avg_psth_by_int_state_and_category.pkl"
 
     # === Plots ===
 

@@ -36,6 +36,7 @@ def save_df_to_pkl(df: pd.DataFrame, path: Path, protocol: int = pickle.HIGHEST_
     - protocol (int): Pickle protocol version (default: highest).
     """
     try:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'wb') as f:
             pickle.dump(df, f, protocol=protocol)

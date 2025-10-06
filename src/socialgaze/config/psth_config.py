@@ -31,6 +31,7 @@ class PSTHConfig(BaseConfig):
         self.psth_per_trial_path = self.psth_paths.get_psth_per_trial_path()
         self.avg_face_obj_path = self.psth_paths.get_avg_face_obj_path()
         self.avg_int_non_int_face_path = self.psth_paths.get_avg_int_non_int_face_path()
+        self.avg_psth_by_int_state_and_category_path = self.psth_paths.get_avg_psth_by_int_state_and_category_path()
 
         # === PSTH plots output (date-specific) ===
         self.psth_plot_date_dir = self.psth_paths.get_psth_plot_date_dir()

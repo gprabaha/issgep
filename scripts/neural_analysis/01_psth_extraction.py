@@ -60,10 +60,6 @@ def main():
         interactivity_detector=interactivity_detector,
     )
 
-    logger.info("Starting per-fixation PSTH extraction...")
-    extractor.compute_psth_per_trial()
-    psth_per_trial = extractor.fetch_psth("trial_wise")
-    pdb.set_trace()
 
     try:
         logger.info("Starting per-fixation PSTH extraction...")
@@ -72,8 +68,8 @@ def main():
         logger.info("Computing mean PSTH: face vs. object...")
         extractor.compute_avg_face_obj()
 
-        logger.info("Computing mean PSTH: interactive vs. non-interactive face...")
-        extractor.compute_avg_int_non_int_face()
+        logger.info("Computing mean PSTH: different interactive states face...")
+        extractor.compute_avg_psth_by_state_and_category()
 
         logger.info("PSTH extraction pipeline completed successfully.")
 
